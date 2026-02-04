@@ -8,6 +8,7 @@ export interface Message {
   isError?: boolean;
   feedback?: 'positive' | 'negative';
   groundingLinks?: Array<{ title: string; uri: string }>;
+  ticketId?: string; // Track generated ticket IDs
 }
 
 export interface KnowledgeSource {

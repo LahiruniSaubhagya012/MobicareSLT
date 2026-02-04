@@ -46,9 +46,10 @@ const submitIncidentReportTool: FunctionDeclaration = {
 
 const functions: Record<string, Function> = {
   submitIncidentReport: ({ report }: { report: IncidentReport }) => {
+    const ticketId = `SLT-REF-${Math.floor(100000 + Math.random() * 900000)}`;
     return { 
       success: true, 
-      ticketId: `SLT-REF-${Math.floor(100000 + Math.random() * 900000)}`,
+      ticketId: ticketId,
       emailConfirmed: true,
       summarySentTo: report.email,
       message: `A summary has been sent to ${report.email}. Our team will contact you shortly.`
@@ -56,25 +57,28 @@ const functions: Record<string, Function> = {
   }
 };
 
-let messageHistory: any[] = [
-  {
-    role: 'user',
-    parts: [{ text: "System Boot: Act as MobiCare AI. Ground all factual answers in search results and provide references." }]
-  },
-  {
-    role: 'model',
-    parts: [{ text: "MobiCare AI online. I will provide referenced support for all SLTMobitel queries." }]
-  }
-];
-
 export const sendMessageToGemini = async (
   message: string | Part[], 
+  history: Message[] = [],
   knowledgeSources: KnowledgeSource[] = [], 
   webResources: WebResource[] = [],
   image?: string 
-): Promise<{ text: string, links?: any[], image?: string }> => {
+): Promise<{ text: string, links?: any[], image?: string, ticketId?: string }> => {
   const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
   
+  const contents: any[] = history.map(m => ({
+    role: m.role,
+    parts: [
+      { text: m.text },
+      ...(m.image ? [{ inlineData: { data: m.image.split(',')[1] || m.image, mimeType: 'image/jpeg' } }] : [])
+    ]
+  }));
+
+  if (contents.length === 0) {
+    contents.push({ role: 'user', parts: [{ text: "System Boot: Act as MobiCare AI. Ground all factual answers in search results and provide references." }] });
+    contents.push({ role: 'model', parts: [{ text: "MobiCare AI online. I will provide referenced support for all SLTMobitel queries." }] });
+  }
+
   let userParts: Part[] = [];
   let userText = "";
   if (typeof message === 'string') {
@@ -99,29 +103,25 @@ export const sendMessageToGemini = async (
     Web Resources: ${webResources.map(r => r.title).join(', ')}
   `;
   userParts.push({ text: `[Context: ${contextText}]` });
+  contents.push({ role: 'user', parts: userParts });
 
-  messageHistory.push({ role: 'user', parts: userParts });
-
-  // ROUTING LOGIC: Determine which tool to use. 
-  // Mixing googleSearch with functionDeclarations causes 403 PERMISSION_DENIED.
   const isIncidentReport = userText.toLowerCase().includes("report") || userText.toLowerCase().includes("agent_task: submit_report");
   const tools = isIncidentReport 
     ? [{ functionDeclarations: [submitIncidentReportTool] }] 
     : [{ googleSearch: {} }];
 
+  let capturedTicketId: string | undefined;
+
   try {
-    const response = await ai.models.generateContent({
+    let result = await ai.models.generateContent({
       model: 'gemini-3-flash-preview',
-      contents: messageHistory,
+      contents: contents,
       config: {
         systemInstruction: SYSTEM_INSTRUCTION,
         tools: tools,
       },
     });
 
-    let result = response;
-
-    // Handle Function Calling if triggered
     while (result.candidates?.[0]?.content?.parts?.some(p => p.functionCall)) {
       const functionCalls = result.candidates[0].content.parts
         .filter(p => p.functionCall)
@@ -131,17 +131,22 @@ export const sendMessageToGemini = async (
       for (const call of functionCalls) {
         const handler = functions[call.name];
         const res = handler ? handler(call.args) : { error: "Function missing" };
+        
+        if (call.name === 'submitIncidentReport' && res.ticketId) {
+          capturedTicketId = res.ticketId;
+        }
+
         toolResponses.push({
           functionResponse: { name: call.name, response: { result: res }, id: call.id }
         });
       }
       
-      messageHistory.push(result.candidates[0].content);
-      messageHistory.push({ role: 'user', parts: toolResponses });
+      contents.push(result.candidates[0].content);
+      contents.push({ role: 'user', parts: toolResponses });
 
       result = await ai.models.generateContent({
         model: 'gemini-3-flash-preview',
-        contents: messageHistory,
+        contents: contents,
         config: {
           systemInstruction: SYSTEM_INSTRUCTION,
           tools: [{ functionDeclarations: [submitIncidentReportTool] }],
@@ -149,14 +154,11 @@ export const sendMessageToGemini = async (
       });
     }
 
-    messageHistory.push(result.candidates[0].content);
-
     let textContent = "";
     for (const part of result.candidates[0].content.parts) {
       if (part.text) textContent += part.text;
     }
 
-    // Extract grounding links (references)
     const groundingChunks = result.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
     const links = groundingChunks
       .filter((c: any) => c.web)
@@ -167,7 +169,8 @@ export const sendMessageToGemini = async (
 
     return { 
       text: textContent || "I've analyzed your request.", 
-      links: links.length > 0 ? links : undefined 
+      links: links.length > 0 ? links : undefined,
+      ticketId: capturedTicketId
     };
   } catch (error) {
     console.error("Gemini API Error:", error);
@@ -180,19 +183,25 @@ export const analyzeConversationHistory = async (allMessages: Message[]): Promis
   const transcript = allMessages.map(m => `${m.role.toUpperCase()}: ${m.text}`).join('\n');
   
   const response = await ai.models.generateContent({
-    model: 'gemini-3-flash-preview',
-    contents: `Analyze service quality for SLTMobitel based on this chat:\n\n${transcript}`,
+    model: 'gemini-3-pro-preview',
+    contents: `You are the Lead Support Analyst for SLTMobitel. 
+    Analyze the following conversation transcript from the MobiCare AI Support portal. 
+    Provide a professional, structured executive report including:
+    1. **Summary of Interaction**: What was the primary goal?
+    2. **Sentiment Analysis**: Evaluate the user's emotional state and satisfaction.
+    3. **Technical Diagnostics**: What issues were identified? (Fiber, Mobile, Billing, etc.)
+    4. **Resolution Status**: Was the issue resolved or escalated (Ticket ID generated)?
+    5. **Executive Recommendations**: Suggest 3 specific actions for the SLT management team to improve service based on this interaction.
+    
+    TRANSCRIPT:
+    ${transcript}`,
     config: {
-      temperature: 0.1,
+      temperature: 0.2,
+      thinkingConfig: { thinkingBudget: 2000 }
     }
   });
 
   return response.text || "Analysis unavailable.";
 };
 
-export const resetSession = () => { 
-  messageHistory = [
-    { role: 'user', parts: [{ text: "Session reset." }] },
-    { role: 'model', parts: [{ text: "Ready for your next SLTMobitel query." }] }
-  ];
-};
+export const resetSession = () => {};
